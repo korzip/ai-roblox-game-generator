@@ -1,0 +1,7 @@
+{
+  "name": "VibeBlocksMCP",
+  "tree": {
+    "$className": "ServerScript",
+    "$path": "init.lua"
+  }
+}
