@@ -45,10 +45,27 @@ MCP_TOOLS = [
 # 명령 큐
 command_queue = []
 _sse_clients: Set[asyncio.Queue] = set()
+_mcp_sse_clients: Set[asyncio.Queue] = set()
 
 @app.get("/")
 async def root():
     return {"message": "Vibe Blocks MCP Server", "status": "running", "tools": len(MCP_TOOLS)}
+
+def _oauth_metadata(request: Request) -> Dict[str, Any]:
+    base_url = f"{request.url.scheme}://{request.url.netloc}"
+    return {
+        "issuer": base_url,
+        "authorization_endpoint": "",
+        "token_endpoint": "",
+        "response_types_supported": [],
+        "grant_types_supported": [],
+    }
+
+@app.get("/.well-known/oauth-authorization-server")
+@app.get("/.well-known/oauth-authorization-server/mcp/sse")
+@app.get("/mcp/sse/.well-known/oauth-authorization-server")
+async def oauth_server_metadata(request: Request):
+    return _oauth_metadata(request)
 
 @app.get("/sse")
 @app.post("/sse")
@@ -88,6 +105,43 @@ async def sse_endpoint(request: Request):
 
     return EventSourceResponse(
         event_generator(),
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*"
+        }
+    )
+
+@app.get("/mcp/sse")
+@app.post("/mcp/sse")
+async def mcp_sse_endpoint(request: Request):
+    if request.method == "POST":
+        body = await request.body()
+        accept_header = request.headers.get("accept") or ""
+        wants_sse = "text/event-stream" in accept_header
+        print(f"[mcp] POST /mcp/sse accept={accept_header} len={len(body)} wants_sse={wants_sse}")
+        response = None
+        if body:
+            payload = json.loads(body.decode("utf-8"))
+            response = await _handle_rpc(payload)
+        if wants_sse:
+            return EventSourceResponse(
+                _mcp_event_generator(request, response),
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Headers": "*"
+                }
+            )
+        if response is None:
+            return JSONResponse({"ok": True})
+        return JSONResponse(response)
+
+    print("[mcp] GET /mcp/sse")
+    return EventSourceResponse(
+        _mcp_event_generator(request, None),
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
@@ -207,6 +261,8 @@ async def _handle_rpc(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "serverInfo": {"name": "vibe-blocks", "version": "1.0.0"},
             },
         }
+    if method in ("initialized", "notifications/initialized"):
+        return None
 
     if method == "tools/list":
         return {
@@ -238,6 +294,48 @@ async def messages(payload: Dict[str, Any] = Body(...)):
         for queue in list(_sse_clients):
             await queue.put(response)
     return {"ok": True}
+
+@app.post("/mcp/messages")
+async def mcp_messages(payload: Dict[str, Any] = Body(...)):
+    print(f"[mcp] POST /mcp/messages method={payload.get('method')}")
+    response = await _handle_rpc(payload)
+    if response is None:
+        return {"ok": True}
+    if _mcp_sse_clients:
+        for queue in list(_mcp_sse_clients):
+            await queue.put(response)
+    return JSONResponse(response)
+
+async def _mcp_event_generator(
+    request: Request,
+    initial_message: Optional[Dict[str, Any]],
+):
+    try:
+        queue: asyncio.Queue = asyncio.Queue()
+        _mcp_sse_clients.add(queue)
+        base_url = str(request.base_url).rstrip("/")
+        endpoint_url = base_url + "/mcp/messages"
+        print(f"[mcp] SSE endpoint event {endpoint_url}")
+        yield {"event": "endpoint", "data": endpoint_url}
+        if initial_message is not None:
+            print("[mcp] SSE initial message")
+            yield {"event": "message", "data": json.dumps(initial_message)}
+
+        while True:
+            try:
+                message = await asyncio.wait_for(queue.get(), timeout=10)
+                yield {"event": "message", "data": json.dumps(message)}
+            except asyncio.TimeoutError:
+                yield {"event": "ping", "data": "{}"}
+                if await request.is_disconnected():
+                    break
+                continue
+    except Exception as e:
+        print(f"MCP SSE Error: {e}")
+    finally:
+        if 'queue' in locals():
+            _mcp_sse_clients.discard(queue)
+
 
 @app.post("/plugin_result")
 async def plugin_result(result: Dict[str, Any]):
